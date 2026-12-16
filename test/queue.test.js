@@ -31,6 +31,11 @@ function makeEl(id) {
       this.parent = null;
     },
     setAttribute() {}, select() {},
+    reportValidity() {
+      if (!this.value) return true;
+      const n = Number(this.value);
+      return id === "baseline-input" ? Number.isInteger(n) && n >= 1 : n >= 0.1;
+    },
     selectionStart: null,
     setSelectionRange(start) { this.selectionStart = start; },
     focus() { activeElement = this; },
@@ -1870,6 +1875,153 @@ const caloriesStore = () => ({ ...baseStore(), "protein.calories": "1" });
       grouped);
     check("the stampless item stands alone",
       grouped.some((b) => b.items.length === 1 && b.items[0].name === "Toast"), grouped);
+  }
+
+  // ---- 62. Both types use the configured model. Food and photos stay on the food side.
+  const balance = (h) => descendants(h.els.energy).find((e) => e.className === "energy-line balance")?.children[1].textContent;
+  {
+    console.log("62. activity, food, corrections and balance");
+    const requests = [];
+    const h = makeHarness({
+      store: caloriesStore(),
+      fetchImpl: async (_, init) => {
+        requests.push(JSON.parse(init.body));
+        return requests.length === 1
+          ? ok([{ name: "Dinner", protein_g: 40, calories_kcal: 850, calorie_certainty: "high" }])
+          : ok([
+            { name: "Castells", amount: "2 h", calories_kcal: 340, calorie_certainty: "medium", protein_g: 50 },
+            { name: "Walk", amount: "45 min", calories_kcal: 125.6, calorie_certainty: "low" },
+            { name: "Bike", amount: "10 km", calories_kcal: 240, calorie_certainty: "high" }
+          ]);
+      }
+    });
+    h.els["metric-calories"].click();
+    check("balance waits for a baseline", !balance(h) && !h.els["baseline-link"].hidden);
+    h.els["baseline-link"].click();
+    h.els["baseline-input"].value = "2300";
+    h.els["weight-input"].value = "82.5";
+    h.els["model-input"].value = "my-model";
+    h.els["api-key-save"].click();
+    h.els["food-input"].value = "dinner";
+    h.els["log-btn"].click();
+    await settle();
+    check("balance before exercise", balance(h) === "-1450 kcal", balance(h));
+    h.els["food-input"].value = "half a bagel";
+    h.ctx.setPhoto({ mediaType: "image/jpeg", data: "draft" });
+    h.els["metric-activity"].click();
+    check("activity has no food or camera", h.els["photo-btn"].hidden && h.els["food-input"].hidden && !shown(h).length);
+    h.els["activity-input"].value = "two hours Castells, 45 minutes walk after dinner and cycling 10 km";
+    h.els["log-btn"].click();
+    check("queue pins type without a food photo", q(h)[0].kind === "activity" && !q(h)[0].image, q(h));
+    await settle();
+    check("same configured model", requests.length === 2 && requests.every((r) => r.model === "my-model"));
+    const prompts = requests.map((r) => r.messages[0].content);
+    check("weight only goes with activity", !prompts[0].includes("82.5 kg") && prompts[1].includes("82.5 kg"));
+    check("requests extra burn and passes raw entry", /ABOVE/.test(prompts[1]) && /two hours Castells/.test(prompts[1]));
+    check("baseline stays local", !prompts[1].includes("2300"));
+    check("newest first, positive kcal", shown(h).join() === "Bike,Walk,Castells" && figures(h).join() === "240 kcal,126 kcal,340 kcal", shown(h));
+    check("food minus baseline and activity", balance(h) === "-2156 kcal", balance(h));
+    h.els["sort-toggle"].click();
+    check("sort by extra burn", shown(h).join() === "Castells,Bike,Walk" && h.els["sort-toggle"].textContent === "most calories");
+    h.els["sort-toggle"].click();
+    check("least sure first", shown(h).join() === "Walk,Castells,Bike", shown(h));
+    h.els["batches-toggle"].click();
+    check("activity-only batches", h.els.batches.children.length === 1 && h.els.batches.children[0].children[1].textContent === "706 kcal");
+    const key = h.ctx.todayKey();
+    h.ctx.startEdit(days(h)[key][2].id);
+    fld(h, "edit-grams").value = "100";
+    ctl(h, "not sure").click();
+    ctl(h, "Save").click();
+    check("correct without a new request", balance(h) === "-2130 kcal" && requests.length === 2);
+    check("activity stays typed and retains certainty edit", days(h)[key][2].kind === "activity" && days(h)[key][2].calorieCertainty === "high");
+    h.ctx.openHistory(key);
+    const list = h.els["history-body"].children.find((e) => e.className === "hist-items");
+    check("history separates activities", list.children.length === 3 && h.els["history-sub"].textContent === "680 kcal extra activity");
+    check("history reflects corrected balance", descendants(h.els["history-body"]).some((e) => e.textContent === "-2130 kcal"));
+    h.ctx.closeHistory();
+    h.ctx.removeItem(days(h)[key][1].id);
+    h.els["metric-calories"].click();
+    check("deletion updates food view balance", balance(h) === "-1790 kcal");
+    check("intake stays separate", shown(h).join() === "Dinner" && figures(h)[0] === "850 kcal");
+    check("meal draft and attachment survive", h.els["food-input"].value === "half a bagel" && h.ctx.pendingPhoto.data === "draft");
+    h.els["metric-protein"].click();
+    check("no activity in protein totals or rows", shown(h).join() === "Dinner" && h.els.total.innerHTML.startsWith("40<") && !balance(h));
+  }
+
+  // ---- 63. A reload, date rollover and settings change must not reclassify a queued activity.
+  {
+    console.log("63. offline activity");
+    const h = makeHarness({ store: caloriesStore(), online: false, fetchImpl: netFail });
+    h.els["metric-activity"].click();
+    h.els["activity-input"].value = "45 min walk";
+    h.els["log-btn"].click();
+    await settle();
+    const pending = q(h);
+    check("offline activity queued", pending.length === 1 && pending[0].kind === "activity");
+    const yesterday = new Date();
+    yesterday.setDate(yesterday.getDate() - 1);
+    const key = h.ctx.fmt(yesterday);
+    pending[0].date = key;
+    h.store[h.ctx.KEY_QUEUE] = JSON.stringify(pending);
+    delete h.store["protein.calories"];
+    const g = gate();
+    const resumed = makeHarness({ store: h.store, fetchImpl: async () => sse([
+      aDelta('[{"name":"Walk","amount":"45 min","calories_kcal":110,"calorie_certainty":"medium"}'),
+      () => g.held, aDelta("]")
+    ]) });
+    await settle();
+    check("activity disabled, preview still in kcal", resumed.ctx.viewMetric === "protein" && /Walk 110 kcal/.test(pendMeta(resumed)[0]));
+    g.release();
+    await settle();
+    check("result lands on original date as activity", days(resumed)[key][0].kind === "activity" && !q(resumed).length);
+    resumed.ctx.openHistory("list");
+    check("no phantom food history or averages", !/day logged/.test(resumed.els["history-sub"].textContent) && /Not enough/.test(resumed.els["week-avg"].textContent));
+    resumed.els["calories-toggle"].checked = true;
+    resumed.els["calories-toggle"].listeners.change[0]();
+    resumed.ctx.setMetric("activity");
+    check("activity history survives toggle", resumed.els["history-sub"].textContent === "1 day logged");
+    check("activity average uses its own days", /110 kcal/.test(resumed.els["week-avg"].textContent));
+  }
+
+  // ---- 64. Baselines apply prospectively and clearing a setting keeps old days intact.
+  {
+    console.log("64. baseline history");
+    const h = makeHarness({ store: { ...caloriesStore(), "protein.metric": "calories",
+      "protein.baselines": '{"2020-01-01":2100}' }, fetchImpl: netFail });
+    const today = h.ctx.todayKey();
+    h.ctx.saveDays({ [today]: [{ id: "old", name: "Meal", protein: 30, calories: 2500 }] });
+    h.ctx.render();
+    check("baseline carries forward", balance(h) === "+400 kcal" && Number(h.els["baseline-input"].value) === 2100);
+    h.els["baseline-input"].value = "-1";
+    h.els["api-key-save"].click();
+    check("negative baseline rejected", h.ctx.baselineFor(today) === 2100);
+    h.els["baseline-input"].value = "2500";
+    h.els["api-key-save"].click();
+    check("zero balance and previous baseline", balance(h) === "0 kcal" && h.ctx.baselineFor("2020-02-02") === 2100);
+    h.ctx.saveDays({ [today]: [{ id: "legacy", name: "Meal", protein: 30, calories: 0, calorieCertainty: "" }] });
+    h.ctx.render();
+    check("no misleading balance for protein-only food", balance(h) === "Missing food kcal");
+    h.ctx.updateItem("legacy", { calories: 400, calorieCertainty: "medium" });
+    check("adding missing intake restores balance", balance(h) === "-2100 kcal");
+    h.els["baseline-input"].value = "";
+    h.els["api-key-save"].click();
+    check("clear without rewriting history", !balance(h) && !h.ctx.baselineFor(today) && h.ctx.baselineFor("2020-02-02") === 2100);
+  }
+
+  // ---- 65. Bad activity results must not silently become zero or a partial total.
+  {
+    console.log("65. unusable activity response");
+    const h = makeHarness({ store: { ...caloriesStore(), "protein.metric": "activity" },
+      fetchImpl: async () => ok([{ name: "Walk", calories_kcal: 80 }, { name: "Run" }]) });
+    h.ctx.MAX_ATTEMPTS = 1;
+    h.els["activity-input"].value = "walk then run";
+    h.els["log-btn"].click();
+    await settle();
+    check("invalid estimates stay queued", !shown(h).length && q(h)[0]?.parked && /activity/.test(q(h)[0].error));
+    h.ctx.fetch = async () => ok([]);
+    h.ctx.retryPending(q(h)[0].id);
+    await settle();
+    check("empty result has activity-specific guidance", /No activity/.test(q(h)[0].error));
   }
 
   console.log("\n" + pass + " passed, " + fail + " failed");
